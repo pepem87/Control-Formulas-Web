@@ -10,54 +10,13 @@ from PIL import Image
 import xlsxwriter
 
 import ast
-import hmac
-import time
 
-# La contraseña y los datos de referencia se configuran exclusivamente en
-# los secretos del servidor. Ante configuración ausente, bloquear el acceso.
+# Aplicación de acceso libre. La base de referencia se mantiene en los
+# secretos del servidor y no se incorpora al repositorio público.
 st.set_page_config(page_title="Control Fórmulas", layout="wide")
 
-def require_access():
-    try:
-        cfg = st.secrets["control"]
-        secret = cfg["access_password"]
-        if not isinstance(secret, str) or len(secret) < 20 or secret.startswith("REEMPLAZAR"):
-            raise ValueError("Invalid configuration")
-    except Exception:
-        st.title("Control Fórmulas")
-        st.warning("El acceso aún no está configurado. Contactá al administrador.")
-        st.stop()
-    marker = hashlib.sha256(("control-formulas:" + secret).encode("utf-8")).hexdigest()
-    if hmac.compare_digest(str(st.session_state.get("_access_marker", "")), marker):
-        if st.sidebar.button("Cerrar sesión", key="_logout"):
-            st.session_state.clear()
-            st.rerun()
-        return cfg
-    st.title("Control Fórmulas")
-    st.caption("Acceso restringido al equipo autorizado.")
-    now = time.monotonic()
-    if now < float(st.session_state.get("_blocked_until", 0)):
-        st.warning("Demasiados intentos. Volvé a intentar en un minuto.")
-        st.stop()
-    with st.form("_login", clear_on_submit=True):
-        entered = st.text_input("Contraseña de acceso", type="password")
-        submitted = st.form_submit_button("Ingresar", type="primary")
-    if submitted:
-        if hmac.compare_digest(entered.encode("utf-8"), secret.encode("utf-8")):
-            st.session_state["_access_marker"] = marker
-            st.session_state.pop("_failures", None)
-            st.session_state.pop("_blocked_until", None)
-            st.rerun()
-        fails = int(st.session_state.get("_failures", 0)) + 1
-        st.session_state["_failures"] = fails
-        if fails >= 5:
-            st.session_state["_blocked_until"] = now + 60
-            st.session_state["_failures"] = 0
-        st.error("Acceso no autorizado.")
-    st.stop()
-
-CFG = require_access()
 try:
+    CFG = st.secrets["control"]
     RAW = str(CFG["base_rows"]).strip()
     DESC = ast.literal_eval(str(CFG["descriptions"]))
     PACKS = dict(CFG.get("pack_overrides", {}))
