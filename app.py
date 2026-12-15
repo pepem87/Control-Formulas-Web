@@ -6,7 +6,7 @@ import streamlit as st
 import pandas as pd
 import fitz
 import pytesseract
-from PIL import Image
+from PIL import Image, ImageOps
 import xlsxwriter
 
 import ast
@@ -72,7 +72,7 @@ def crop(im,box):
 def ocr(im,numeric=False):
     cfg="--psm 6 -c preserve_interword_spaces=1"
     if numeric: cfg+=" -c tessedit_char_whitelist=0123456789.,"
-    return pytesseract.image_to_string(im,lang="eng",config=cfg)
+    return pytesseract.image_to_string(im,lang="eng",config=cfg,timeout=30)
 def read_dec(ps):
     rows=[]; hospital=""
     for t,im in ps:
@@ -85,7 +85,7 @@ def read_dec(ps):
                 r,s,u,q=map(num,line.split()); rows.append([int(r),u,s,q])
     return rows,hospital
 def read_anexo(ps,d):
-    rows=[]; ini=fin=total=None
+    rows=[]; ini=fin=total=None; issues=[]
     for t,im in ps:
         if "Hoja Adicional de Firmas" in t: continue
         dates=re.findall(r"\d{1,2}/\d{1,2}/\d{4}",t)
@@ -105,8 +105,12 @@ def read_anexo(ps,d):
         else:
             # Extracción asistida para el formato aportado; cualquier lectura debe revisarse.
             cols=[]
-            for box in [(.02,.35,.102,.526),(.391,.35,.457,.526),(.783,.35,.847,.526),(.85,.35,.99,.552)]:
-                z=ocr(crop(im,box),True)
+            for ci,box in enumerate([(.035,.354,.09,.525),(.391,.35,.457,.526),(.783,.35,.847,.526),(.85,.35,.99,.552)]):
+                section=crop(im,box)
+                if ci==0:
+                    section=ImageOps.autocontrast(section.convert("L"))
+                    section=section.resize((section.width*3,section.height*3))
+                z=ocr(section,True)
                 vals=[]
                 for l in z.splitlines():
                     l=l.strip().rstrip(".,")
@@ -116,12 +120,12 @@ def read_anexo(ps,d):
                 cols.append(vals)
             rr,qq,pp,tt=cols
             if len(tt)==len(qq)+1: total=tt.pop()
-            # No completar renglones ausentes como si fueran extraídos.
-            # Si coincide el número de filas, usar orden de declaración como sugerencia editable.
-            if len(rr)!=len(qq): rr=[x[0] for x in d] if len(d)==len(qq) else []
-            if len(rr)==len(qq)==len(pp)==len(tt):
+            # No reconstruir renglones desde la Declaración: podría ocultar omisiones.
+            if rr and len(rr)==len(qq)==len(pp)==len(tt) and all(x==int(x) and x>0 for x in rr):
                 for r,q,p,v in zip(rr,qq,pp,tt): rows.append([int(r),q,p,v,provider(int(r),p)])
-    return rows,ini,fin,total
+            else:
+                issues.append("Anexo escaneado: no se pudieron alinear las columnas de renglón, cantidad, precio y total.")
+    return rows,ini,fin,total,issues
 def evaluate(d,a,refs,days,base):
     dm={int(x[0]):x for x in d}
     results=[]
@@ -176,7 +180,7 @@ def make_excel(d,a,refs,ini,fin,base,total,hospital,names):
         t.write_formula(j-1,9,f'=IF(F{j}>0,E{j}*F{j},"")',n,decl*ref if ref else "")
     h=len(results)+10
     t.merge_range(h-1,0,h-1,9,"ANEXO I · "+names[1],blue)
-    t.write_row(h,0,["Renglón","Proveedor (confirmar)","Cantidad","Precio","Total informado","Factor N/M","Cantidad g/ml","Total calculado","Diferencia","Control"],blue)
+    t.write_row(h,0,["Renglón","Proveedor identificado / inferido","Cantidad","Precio","Total informado","Factor N/M","Cantidad g/ml","Total calculado","Diferencia","Control"],blue)
     ar=h+2; arend=ar+len(a)-1; br={}; bh=arend+4
     t.merge_range(bh-2,0,bh-2,9,"BASE INTERNA · "+FUENTE,ochre)
     t.write_row(bh-1,0,["Renglón","Proveedor","Presentación","Unidad","Cantidad M","Cantidad N","Factor N/M","Precio histórico","Fila análisis","Múltiplo"],ochre)
@@ -232,63 +236,121 @@ def make_excel(d,a,refs,ini,fin,base,total,hospital,names):
             sh.conditional_format(rg,{"type":"formula","criteria":'=$'+col+str(first)+'="'+label+'"',"format":fmt(bold=True,font_color=fg,bg_color=bg)})
     w.close(); return f.getvalue()
 
+def partial_excel(d,a,ini,fin,total,hospital,names,issues):
+    # Reporte explícitamente incompleto: no transformar datos ausentes en ceros.
+    f=io.BytesIO(); w=xlsxwriter.Workbook(f,{"in_memory":True,"strings_to_formulas":False,"strings_to_urls":False})
+    s=w.add_worksheet("Resultados de control"); t=w.add_worksheet("Detalle")
+    head=w.add_format({"bold":True,"font_color":"white","bg_color":"#216D65","text_wrap":True,"valign":"vcenter"})
+    title=w.add_format({"bold":True,"font_size":16,"font_color":"white","bg_color":"#17364B"})
+    blue=w.add_format({"bold":True,"font_color":"white","bg_color":"#24688F","text_wrap":True})
+    warn=w.add_format({"bold":True,"font_color":"#92400E","bg_color":"#FEF3C7","text_wrap":True,"valign":"vcenter"})
+    numfmt=w.add_format({"num_format":"#,##0.00"})
+    txt=w.add_format({"text_wrap":True,"valign":"vcenter"})
+    for sh in (s,t):
+        sh.hide_gridlines(2); sh.set_column("A:A",13); sh.set_column("B:B",45); sh.set_column("C:G",21); sh.set_landscape(); sh.fit_to_pages(1,0)
+    s.freeze_panes(3,0)
+    s.merge_range("A1:G1","RESULTADOS DE CONTROL | LECTURA INCOMPLETA",title)
+    s.merge_range("A2:G2",(hospital or "Hospital no identificado")+" · "+CONVENIO,txt)
+    s.merge_range("A3:G3","Período: "+(str(ini) if ini else "No leído")+" al "+(str(fin) if fin else "No leído"),txt)
+    s.merge_range("A5:G5","01 | COMPARATIVA DE CANTIDADES",head)
+    s.merge_range("A6:G6","NO EVALUABLE: faltan datos fiables para el control completo. Consultar Detalle.",warn); s.set_row(5,34)
+    s.merge_range("A8:G8","02 | COMPARATIVA DE PRECIOS E IMPORTES",head)
+    s.write_row("A9",["Renglón","Descripción","Precio unitario","Total informado","Total calculado","Diferencia","Resultado"],head); s.set_row(8,32)
+    t.merge_range("A1:G1","DETALLE | DOCUMENTOS Y OBSERVACIONES",title)
+    t.merge_range("A2:G2","DECLARACIÓN DE USO · "+names[0],blue)
+    t.write_row("A3",["Renglón","Descripción","Uso trimestral","Stock","Cantidad declarada"],blue)
+    for i,(r,u,stock,q) in enumerate(d,4): t.write_row(i-1,0,[int(r),desc(int(r)),u,stock,q],numfmt)
+    h=len(d)+6
+    t.merge_range(h-1,0,h-1,6,"ANEXO I · "+names[1],blue)
+    t.write_row(h,0,["Renglón","Proveedor inferido","Cantidad","Precio","Total informado"],blue)
+    for i,(r,q,p,v,prov) in enumerate(a,10):
+        j=h+2+i-10; calc=cash(q*p); delta=cash(calc-v)
+        t.write_row(j-1,0,[int(r),prov,q,p,v],numfmt)
+        s.write(i-1,0,int(r)); s.write(i-1,1,desc(int(r)),txt); s.set_row(i-1,38)
+        s.write_formula(i-1,2,f"=Detalle!D{j}",numfmt,p)
+        s.write_formula(i-1,3,f"=Detalle!E{j}",numfmt,v)
+        s.write_formula(i-1,4,f"=ROUND(Detalle!C{j}*C{i},2)",numfmt,calc)
+        s.write_formula(i-1,5,f"=E{i}-D{i}",numfmt,delta)
+        s.write_formula(i-1,6,f'=IF(ABS(F{i})<0.005,"COINCIDE PARCIAL","NO COINCIDE")',warn,"COINCIDE PARCIAL" if abs(delta)<.005 else "NO COINCIDE")
+    k=10+len(a)
+    s.merge_range(k-1,0,k-1,6,"TOTAL GENERAL NO VALIDADO · Control parcial de las filas leídas",warn); s.set_row(k-1,34)
+    t.write(h+len(a)+2,0,"Total Anexo",blue)
+    if total is not None: t.write(h+len(a)+2,1,total,numfmt)
+    else: t.write(h+len(a)+2,1,"No leído",warn)
+    t.merge_range(h+len(a)+4,0,h+len(a)+4,6,"OBSERVACIONES DE LECTURA",head)
+    for i,msg in enumerate(issues,h+len(a)+5):
+        t.merge_range(i,0,i,6,msg,warn); t.set_row(i,35)
+    w.close(); return f.getvalue()
+
 st.title("Control de requerimientos · Fórmulas nutricionales")
-st.caption(CONVENIO+" · "+PROCESO+" | Piloto · "+str(sum(len(x) for x in B.values()))+" adjudicaciones")
-st.info("Subí ambos documentos. Confirmá las lecturas y las equivalencias antes de descargar. El precio informado por el hospital se usa para recalcular importes.")
+st.caption(CONVENIO+" · "+PROCESO+" | "+str(sum(len(x) for x in B.values()))+" adjudicaciones")
+st.info("Cargá los dos archivos. El control se realiza automáticamente y el Excel queda disponible para descargar. No se exige confirmación manual.")
 c1,c2=st.columns(2)
 f1=c1.file_uploader("Declaración de Uso",type=["pdf","png","jpg","jpeg","tif","tiff"],key="fn_dec")
 f2=c2.file_uploader("Anexo I de Requerimiento",type=["pdf","png","jpg","jpeg","tif","tiff"],key="fn_req")
-if not f1 or not f2: st.stop()
-key=hashlib.sha256(f1.getvalue()+f2.getvalue()).hexdigest()
-if st.button("Leer documentación",type="primary"):
-    try:
-        with st.spinner("Leyendo documentos…"):
-            d,h=read_dec(pages(f1)); a,ini,fin,total=read_anexo(pages(f2),d)
-            st.session_state["fn_loaded"]=(key,d,a,h,ini,fin,total)
-            st.session_state["fn_revision"]=st.session_state.get("fn_revision",0)+1
-    except Exception as e: st.error("No se pudo leer la documentación. Verificá el formato e intentá nuevamente.")
-if "fn_loaded" not in st.session_state or st.session_state["fn_loaded"][0]!=key: st.stop()
-_,d,a,h,ini,fin,total=st.session_state["fn_loaded"]; k=key+str(st.session_state["fn_revision"])
-st.warning("Revisá las filas y números contra los originales. En escaneos la lectura es asistida y puede omitir filas; si el OCR no leyó el renglón, se sugiere el orden de la Declaración cuando coincide la cantidad de filas. Agregá o corregí lo que falte.")
-with st.expander("Ver documentos originales"):
-    for file in (f1,f2):
-        st.write(file.name)
-        for _,im in pages(file)[:3]: st.image(im,use_container_width=True)
-hospital=st.text_input("Hospital (verificar coincidencia en ambos documentos)",h,key=k+"h")
-c=st.columns(3)
-ini=c[0].date_input("Inicio",ini,format="DD/MM/YYYY",key=k+"ini")
-fin=c[1].date_input("Fin",fin,format="DD/MM/YYYY",key=k+"fin")
-base=c[2].number_input("Base trimestral (días)",min_value=1,value=90,key=k+"base")
-st.subheader("Declaración de Uso")
-dc=["Renglón","Uso trimestral","Stock","Cantidad declarada"]
-ac=["Renglón","Cantidad","Precio unitario","Total informado","Proveedor"]
-d=st.data_editor(pd.DataFrame(d,columns=dc).astype(float),num_rows="dynamic",key=k+"d",use_container_width=True).values.tolist()
-st.subheader("Anexo I")
-a=st.data_editor(pd.DataFrame(a,columns=ac).astype({x:float for x in ac[:4]}),num_rows="dynamic",key=k+"a",use_container_width=True,column_config={"Proveedor":st.column_config.SelectboxColumn(options=PROVIDERS)}).values.tolist()
-total=st.number_input("Importe total impreso en Anexo I",min_value=0.0,value=float(total) if total is not None else None,step=.01,format="%.2f",key=k+"t")
-if not d or not a: st.info("Completá las filas de ambos documentos."); st.stop()
-def valid(x): return isinstance(x,(int,float)) and math.isfinite(x) and x>=0
-if any(not all(valid(v) for v in x[:4]) or x[0]!=int(x[0]) or x[0]<1 for x in d+a): st.error("Hay datos faltantes, negativos o renglones inválidos."); st.stop()
-if len({x[0] for x in d})!=len(d): st.error("Renglones duplicados en Declaración: revisar."); st.stop()
-if not hospital.strip() or ini is None or fin is None or fin<ini or total is None: st.error("Completá hospital, fechas válidas e importe total documental."); st.stop()
-refs={}
-for r in sorted({int(x[0]) for x in d+a}):
-    opts=B.get(r,[]); contents=sorted({o[2] for o in opts})
-    if not contents: refs[r]=0; st.warning(f"Renglón {r}: sin adjudicación."); continue
-    if len(contents)==1: refs[r]=contents[0]
-    else: refs[r]=st.selectbox(f"Renglón {r}: confirmar referencia de consumo ({opts[0][1]})",[0]+contents,format_func=lambda x:str(x) if x else "Sin definir",key=k+str(r))
-days=(fin-ini).days+1; res=evaluate(d,a,refs,days,base)
-st.caption(f"Período: {days} días / {base} = {days/base:.2%}")
-def paint(v):
-    return {"COINCIDE":"background-color:#DCFCE7;color:#166534","NO COINCIDE":"background-color:#FEE2E2;color:#991B1B","SIN EQUIVALENCIA":"background-color:#FEF3C7;color:#92400E"}.get(v,"")
-st.subheader("01 | Comparativa de cantidades")
-qd=pd.DataFrame([[r,desc(r),need*ref if ref else None,decl*ref if ref else None,norm,None if norm is None else norm-need*ref,state] for r,need,decl,ref,norm,state in res],columns=["Renglón","Descripción","Necesidad g/ml","Declaración g/ml","Anexo g/ml","Diferencia","Resultado"])
-st.dataframe(qd.style.map(paint,subset=["Resultado"]).format(precision=2,na_rep="—"),hide_index=True,use_container_width=True)
-st.subheader("02 | Comparativa de precios e importes")
-pd2=pd.DataFrame([[int(r),desc(int(r)),p,v,cash(q*p),cash(q*p-v),"COINCIDE" if abs(cash(q*p)-v)<.005 else "NO COINCIDE"] for r,q,p,v,prov in a],columns=["Renglón","Descripción","Precio unitario","Total informado","Total calculado","Diferencia","Resultado"])
-st.dataframe(pd2.style.map(paint,subset=["Resultado"]).format(precision=2),hide_index=True,use_container_width=True)
-rec=sum(cash(x[1]*x[2]) for x in a); c=st.columns(3)
-for col,label,val in zip(c,["Total documental","Total recalculado","Diferencia"],[total,rec,rec-total]): col.metric(label,f"$ {val:,.2f}")
-if abs(sum(x[3] for x in a)-total)>=.005: st.error("La suma de importes informados no coincide con el total impreso.")
-if st.checkbox("Verifiqué todos los datos, hospital, fechas, cantidades y proveedores contra ambos documentos.",key=k+"ok"):
-    st.download_button("Descargar Excel de control",make_excel(d,a,refs,ini,fin,base,total,hospital,(f1.name,f2.name)),"Control_Convenio_Formulas.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",type="primary")
+if not f1 or not f2:
+    st.session_state.pop("fn_auto",None)
+    st.stop()
+key=hashlib.sha256(hashlib.sha256(f1.getvalue()).digest()+hashlib.sha256(f2.getvalue()).digest()).hexdigest()
+if "fn_auto" not in st.session_state or st.session_state["fn_auto"][0]!=key:
+    with st.spinner("Procesando ambos documentos y generando el control…"):
+        d=[]; a=[]; h=""; ini=fin=total=None; issues=[]
+        try:
+            d,h=read_dec(pages(f1))
+        except Exception:
+            issues.append("No se pudo leer la Declaración de Uso.")
+        try:
+            a,ini,fin,total,notes=read_anexo(pages(f2),d)
+            issues.extend(notes)
+        except Exception:
+            issues.append("No se pudo leer el Anexo I.")
+        def valid(x): return isinstance(x,(int,float)) and math.isfinite(x) and x>=0
+        def valid_row(row): return all(valid(x) for x in row[:4]) and row[0]==int(row[0]) and row[0]>=1
+        if any(not valid_row(x) for x in d+a): issues.append("Se detectaron filas inválidas o números no reconocidos.")
+        d=[x for x in d if valid_row(x)]; a=[x for x in a if valid_row(x)]
+        if not d: issues.append("No se extrajeron renglones de la Declaración de Uso.")
+        if not a: issues.append("No se extrajeron renglones del Anexo I.")
+        if len({x[0] for x in d})!=len(d): issues.append("Renglones duplicados en la Declaración; no se puede determinar la tasa de uso.")
+        if not h.strip(): issues.append("No se identificó el hospital en la Declaración.")
+        if ini is None or fin is None or fin<ini: issues.append("No se pudo identificar un período de consumo válido.")
+        if total is None or not valid(total):
+            issues.append("No se pudo leer el importe total impreso del Anexo.")
+            total=None
+        base=90; refs={}
+        for row in d+a:
+            r=int(row[0]); contents={o[2] for o in B.get(r,[])}
+            refs[r]=next(iter(contents)) if len(contents)==1 else 0
+        names=(f1.name,f2.name)
+        if issues:
+            data=partial_excel(d,a,ini,fin,total,h,names,issues)
+            res=[]
+        else:
+            days=(fin-ini).days+1
+            res=evaluate(d,a,refs,days,base)
+            data=make_excel(d,a,refs,ini,fin,base,total,h,names)
+        st.session_state["fn_auto"]=(key,data,res,issues,d,a,ini,fin,total,h)
+_,data,res,issues,d,a,ini,fin,total,h=st.session_state["fn_auto"]
+st.download_button("Descargar Excel de control",data,"Control_Convenio_Formulas.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",type="primary")
+if issues:
+    st.warning("Control incompleto. El Excel descargable indica los datos que no se pudieron leer, sin darlos por correctos.")
+    with st.expander("Observaciones de lectura"):
+        for msg in issues: st.write(msg)
+else:
+    rec=sum(cash(x[1]*x[2]) for x in a)
+    good_money=abs(rec-total)<.005 and abs(sum(x[3] for x in a)-total)<.005 and all(abs(cash(x[1]*x[2])-x[3])<.005 for x in a)
+    qty_ok=sum(x[-1]=="COINCIDE" for x in res)
+    c=st.columns(3)
+    c[0].metric("Cantidades coincidentes",f"{qty_ok}/{len(res)}")
+    c[1].metric("Importe recalculado",f"$ {rec:,.2f}")
+    c[2].metric("Diferencia total",f"$ {rec-total:,.2f}")
+    if qty_ok==len(res) and good_money:
+        st.success("Control aritmético realizado. No se detectaron diferencias en las filas leídas.")
+    else:
+        st.warning("Control realizado con diferencias o equivalencias no identificadas. Consultá el Excel.")
+    with st.expander("Ver resultados del control"):
+        st.caption(f"{h} · {(fin-ini).days+1} días de consumo · base trimestral 90 días")
+        def paint(v): return {"COINCIDE":"background-color:#DCFCE7;color:#166534","NO COINCIDE":"background-color:#FEE2E2;color:#991B1B","SIN EQUIVALENCIA":"background-color:#FEF3C7;color:#92400E"}.get(v,"")
+        qd=pd.DataFrame([[r,desc(r),need*ref if ref else None,decl*ref if ref else None,norm,None if norm is None else norm-need*ref,state] for r,need,decl,ref,norm,state in res],columns=["Renglón","Descripción","Necesidad g/ml","Declaración g/ml","Anexo g/ml","Diferencia","Resultado"])
+        st.dataframe(qd.style.map(paint,subset=["Resultado"]).format(precision=2,na_rep="—"),hide_index=True,use_container_width=True)
+        pd2=pd.DataFrame([[int(r),desc(int(r)),p,v,cash(q*p),cash(q*p-v),"COINCIDE" if abs(cash(q*p)-v)<.005 else "NO COINCIDE"] for r,q,p,v,prov in a],columns=["Renglón","Descripción","Precio unitario","Total informado","Total calculado","Diferencia","Resultado"])
+        st.dataframe(pd2.style.map(paint,subset=["Resultado"]).format(precision=2),hide_index=True,use_container_width=True)
