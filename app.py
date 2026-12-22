@@ -247,10 +247,21 @@ def evaluate(d,a,refs,days,base):
         need=max(0,u*days/base-stock)
         known=r in dm and bool(rows) and ref>0 and all(opts) and len({o[1] for o in B.get(r,[])})==1
         norm=sum(x[1]*o[4]/o[3] for x,o in zip(rows,opts)) if known else None
-        pack=known and all(abs(x[1]*o[4]/o[3]/pack_size(r,o)-round(x[1]*o[4]/o[3]/pack_size(r,o)))<1e-6 for x,o in zip(rows,opts))
-        state="FALTA EN ANEXO" if not rows else "SIN EQUIVALENCIA" if not known else ("COINCIDE" if abs(need-decl)<1e-6 and abs(norm-need*ref)<1e-6 and pack else "NO COINCIDE")
+
+        state=("FALTA EN ANEXO" if not rows else "FALTA DECLARACIÓN" if r not in dm else
+               "SIN EQUIVALENCIA" if not known else
+               "COINCIDE" if abs(norm-decl*ref)<1e-6 else "NO COINCIDE")
         results.append((r,need,decl,ref,norm,state))
     return results
+def presentation(r,a,norm):
+    if norm is None: return "SIN DATOS"
+    for k,q,_,_,prov in a:
+        if int(k)!=r: continue
+        o=option(r,prov)
+        packs=q*o[4]/o[3]/pack_size(r,o)
+        if abs(packs-round(packs))>=1e-6: return "REVISAR"
+    return "ENTERA"
+
 def make_excel(d,a,refs,ini,fin,base,total,hospital,names):
     days=(fin-ini).days+1; results=evaluate(d,a,refs,days,base)
     f=io.BytesIO(); w=xlsxwriter.Workbook(f,{"in_memory":True,"strings_to_formulas":False,"strings_to_urls":False})
@@ -285,6 +296,9 @@ def make_excel(d,a,refs,ini,fin,base,total,hospital,names):
     dm={int(x[0]):x for x in d}; dr={}
     for j,(r,need,decl,ref,norm,state) in enumerate(results,8):
         _,u,stock,q=dm.get(r,[r,0,0,0]); dr[r]=j
+        if r not in dm:
+            t.write_row(j-1,0,[r,desc(r)+" · Falta declaración"],txt)
+            continue
         t.write_row(j-1,0,[r,desc(r),u,stock,q,ref,B[r][0][1] if B.get(r) else "?"],inp)
         t.write(j-1,5,ref,bn)
         t.write_formula(j-1,7,f"=MAX(0,C{j}*$J$4-D{j})",n,need)
@@ -309,27 +323,47 @@ def make_excel(d,a,refs,ini,fin,base,total,hospital,names):
         t.write_formula(j-1,7,f"=ROUND(C{j}*D{j},2)",moneyfmt,calc)
         t.write_formula(j-1,8,f"=H{j}-E{j}",moneyfmt,diff)
         t.write_formula(j-1,9,f'=IF(ABS(I{j})<0.005,"COINCIDE","NO COINCIDE")',status,"COINCIDE" if abs(diff)<.005 else "NO COINCIDE")
-    s.merge_range("A5:G5","01 | COMPARATIVA DE CANTIDADES",green)
-    s.write_row("A6",["Renglón","Descripción del renglón","Necesidad calculada","Declaración (convertida)","Anexo I (convertido)","Diferencia","Resultado"],green); s.set_row(5,35)
+    s.merge_range("A5:G5","01 | CANTIDADES ENTRE DOCUMENTOS · Diferencia = Anexo I − Declaración",green)
+    s.write_row("A6",["Renglón","Descripción del renglón","Presentación del anexo","Declaración (convertida)","Anexo I (convertido)","Diferencia","Resultado"],green); s.set_row(5,35)
     for i,(r,need,decl,ref,norm,state) in enumerate(results,7):
         j=dr[r]; s.write_number(i-1,0,r,txt); s.write(i-1,1,desc(r)+" ("+(B[r][0][1] if B.get(r) else "?")+")",txt); s.set_row(i-1,42)
-        for col,src,val in [(2,"I",need*ref),(3,"J",decl*ref)]:
-            s.write_formula(i-1,col,f'=IF(ISNUMBER(Detalle!{src}{j}),Detalle!{src}{j},"")',n,val if ref else "")
+        for col,src,val in [(3,"J",decl*ref)]:
+            s.write_formula(i-1,col,f'=IF(ISNUMBER(Detalle!{src}{j}),Detalle!{src}{j},"")',n,val if ref and r in dm else "")
         match=[(k,x) for k,x in enumerate(a,ar) if int(x[0])==r]
         cond=",".join(f"Detalle!F{k}<=0" for k,x in match); terms="+".join(f"Detalle!G{k}" for k,x in match)
-        formula=f'=IF(OR(Detalle!F{j}<=0,{cond}),"",{terms})' if match and r in dm and B.get(r) else '=""'
+        formula=f'=IF(OR(Detalle!F{j}<=0,{cond}),"",{terms})' if match and r in dm and len({o[1] for o in B.get(r,[])})==1 else '=""'
         s.write_formula(i-1,4,formula,n,norm if norm is not None else "")
-        s.write_formula(i-1,5,f'=IF(AND(ISNUMBER(C{i}),ISNUMBER(E{i})),E{i}-C{i},"")',n,norm-need*ref if norm is not None else "")
+        s.write_formula(i-1,5,f'=IF(AND(ISNUMBER(D{i}),ISNUMBER(E{i})),E{i}-D{i},"")',n,norm-decl*ref if norm is not None else "")
         pcs=[]
         for k,x in match:
             b=br.get((r,x[4]))
             if b: pcs.append(f"ABS(Detalle!G{k}/Detalle!J{b}-ROUND(Detalle!G{k}/Detalle!J{b},0))<0.000001")
-        extra=","+",".join(pcs) if pcs else ""
-        s.write_formula(i-1,6,f'=IF(NOT(ISNUMBER(F{i})),"SIN EQUIVALENCIA",IF(AND(ABS(F{i})<0.000001,ABS(C{i}-D{i})<0.000001{extra}),"COINCIDE","NO COINCIDE"))',status,state)
-        if not match:
-            s.write(i-1,6,"FALTA EN ANEXO",status)
-    ph=len(results)+9
-    s.merge_range(ph-1,0,ph-1,6,"02 | COMPARATIVA DE PRECIOS E IMPORTES",green)
+        if pcs:
+            s.write_formula(i-1,2,f'=IF(ISNUMBER(F{i}),IF(AND({",".join(pcs)}),"ENTERA","REVISAR"),"SIN DATOS")',status,presentation(r,a,norm))
+        else:
+            s.write(i-1,2,"SIN DATOS",status)
+        if not match or r not in dm:
+            s.write(i-1,6,state,status)
+        else:
+            s.write_formula(i-1,6,f'=IF(NOT(ISNUMBER(F{i})),"SIN EQUIVALENCIA",IF(ABS(F{i})<0.000001,"COINCIDE","NO COINCIDE"))',status,state)
+    nh=len(results)+9
+    s.merge_range(nh-1,0,nh-1,6,"02 | NECESIDAD SEGÚN CONSUMO Y STOCK · Unidades de la declaración",green)
+    s.write_row(nh,0,["Renglón","Stock actual","Uso trimestral","Necesidad del período","Solicitado","Solicitado menos necesidad","Resultado"],green)
+    s.set_row(nh,36)
+    units=fmt(num_format="#,##0.000")
+    for i,(r,need,decl,ref,norm,state) in enumerate(results,nh+2):
+        s.write(i-1,0,r)
+        s.set_row(i-1,32)
+        if r not in dm:
+            s.write(i-1,6,"FALTA DECLARACIÓN",status)
+            continue
+        j=dr[r]
+        for col,src,val in [(1,"D",dm[r][2]),(2,"C",dm[r][1]),(3,"H",need),(4,"E",decl)]:
+            s.write_formula(i-1,col,f"=Detalle!{src}{j}",units,val)
+        s.write_formula(i-1,5,f"=E{i}-D{i}",units,decl-need)
+        s.write_formula(i-1,6,f'=IF(ABS(F{i})<0.000001,"COINCIDE","NO COINCIDE")',status,"COINCIDE" if abs(decl-need)<1e-6 else "NO COINCIDE")
+    ph=nh+len(results)+3
+    s.merge_range(ph-1,0,ph-1,6,"03 | COMPARATIVA DE PRECIOS E IMPORTES",green)
     s.write_row(ph,0,["Renglón","Descripción del renglón","Precio unitario Anexo I","Importe Anexo I","Importe calculado","Diferencia","Resultado"],green); s.set_row(ph,35)
     for i,(r,q,p,v,prov) in enumerate(a,ph+2):
         j=ar+i-ph-2; r=int(r); calc=cash(q*p); diff=cash(calc-v)
@@ -345,8 +379,8 @@ def make_excel(d,a,refs,ini,fin,base,total,hospital,names):
     good=abs(delta)<.005 and abs(sum(x[3] for x in a)-total)<.005 and all(abs(cash(x[1]*x[2])-x[3])<.005 for x in a)
     s.write_formula(last-1,6,f'=IF(AND(ABS(F{last})<0.005,ABS(SUM(D{ph+2}:D{last-1})-D{last})<0.005,COUNTIF(G{ph+2}:G{last-1},"NO COINCIDE")=0),"COINCIDE","NO COINCIDE")',status,"COINCIDE" if good else "NO COINCIDE")
     s.merge_range(last+1,0,last+1,6,"Cantidades en g/ml equivalentes. Precios del Anexo: control aritmético, no de vigencia. Consultar Detalle.",txt)
-    for sh,rg,col,first in [(s,f"G7:G{len(results)+6}","G",7),(s,f"G{ph+2}:G{last}","G",ph+2),(t,f"J{ar}:J{arend}","J",ar)]:
-        for label,fg,bg in [("COINCIDE","#166534","#DCFCE7"),("NO COINCIDE","#991B1B","#FEE2E2"),("SIN EQUIVALENCIA","#92400E","#FEF3C7")]:
+    for sh,rg,col,first in [(s,f"G{nh+2}:G{ph-2}","G",nh+2),(s,f"C7:C{len(results)+6}","C",7),(s,f"G7:G{len(results)+6}","G",7),(s,f"G{ph+2}:G{last}","G",ph+2),(t,f"J{ar}:J{arend}","J",ar)]:
+        for label,fg,bg in [(x,"#92400E","#FEF3C7") for x in ("REVISAR","FALTA EN ANEXO","FALTA DECLARACIÓN")]+[("COINCIDE","#166534","#DCFCE7"),("NO COINCIDE","#991B1B","#FEE2E2"),("SIN EQUIVALENCIA","#92400E","#FEF3C7")]:
             sh.conditional_format(rg,{"type":"formula","criteria":'=$'+col+str(first)+'="'+label+'"',"format":fmt(bold=True,font_color=fg,bg_color=bg)})
     w.close(); return f.getvalue()
 
@@ -568,7 +602,7 @@ if not f1 or not f2:
         st.dataframe(pd.DataFrame(results,columns=cols),hide_index=True,use_container_width=True)
     st.stop()
 st.session_state.pop("fn_single",None)
-key="grid-v1-"+hashlib.sha256(hashlib.sha256(f1.getvalue()).digest()+hashlib.sha256(f2.getvalue()).digest()).hexdigest()
+key="separate-v2-"+hashlib.sha256(hashlib.sha256(f1.getvalue()).digest()+hashlib.sha256(f2.getvalue()).digest()).hexdigest()
 if "fn_auto" not in st.session_state or st.session_state["fn_auto"][0]!=key:
     with st.spinner("Procesando ambos documentos y generando el control…"):
         d=[]; a=[]; h=""; ini=fin=total=None; issues=[]
@@ -618,14 +652,18 @@ else:
     rec=sum(cash(x[1]*x[2]) for x in a)
     good_money=abs(rec-total)<.005 and abs(sum(x[3] for x in a)-total)<.005 and all(abs(cash(x[1]*x[2])-x[3])<.005 for x in a)
     qty_ok=sum(x[-1]=="COINCIDE" for x in res)
-    c=st.columns(3)
-    c[0].metric("Cantidades coincidentes",f"{qty_ok}/{len(res)}")
-    c[1].metric("Importe recalculado",f"$ {rec:,.2f}")
-    c[2].metric("Diferencia total",f"$ {rec-total:,.2f}")
-    if qty_ok==len(res) and good_money:
-        st.success("Control aritmético realizado. No se detectaron diferencias en las filas leídas.")
+    dm={int(x[0]):x for x in d}
+    use_ok=sum(r in dm and abs(need-decl)<1e-6 for r,need,decl,ref,norm,state in res)
+    packs={r:presentation(r,a,norm) for r,_,_,_,norm,_ in res}
+    c=st.columns(4)
+    c[0].metric("Entre documentos",f"{qty_ok}/{len(res)}")
+    c[1].metric("Según uso y stock",f"{use_ok}/{len(d)}")
+    c[2].metric("Importe recalculado",f"$ {rec:,.2f}")
+    c[3].metric("Diferencia total",f"$ {rec-total:,.2f}")
+    if qty_ok==len(res) and use_ok==len(d) and good_money and "REVISAR" not in packs.values():
+        st.success("Coinciden documentos, necesidad calculada e importes.")
     else:
-        st.warning("Control realizado con diferencias o equivalencias no identificadas. Consultá el Excel.")
+        st.warning("Hay diferencias o datos por revisar. Consultá cada control por separado.")
     missing=sorted({r[0] for r in d}-{r[0] for r in a})
     if missing:
         st.warning("Renglones de la declaración ausentes en el Anexo I: "+", ".join(map(str,missing)))
@@ -634,7 +672,13 @@ else:
     with st.expander("Ver resultados del control"):
         st.caption(f"{h} · {(fin-ini).days+1} días de consumo · base trimestral 90 días")
         def paint(v): return {"COINCIDE":"background-color:#DCFCE7;color:#166534","NO COINCIDE":"background-color:#FEE2E2;color:#991B1B","SIN EQUIVALENCIA":"background-color:#FEF3C7;color:#92400E"}.get(v,"")
-        qd=pd.DataFrame([[r,desc(r),need*ref if ref else None,decl*ref if ref else None,norm,None if norm is None else norm-need*ref,state] for r,need,decl,ref,norm,state in res],columns=["Renglón","Descripción","Necesidad g/ml","Declaración g/ml","Anexo g/ml","Diferencia","Resultado"])
+        st.subheader("01 · Cantidades entre documentos")
+        qd=pd.DataFrame([[r,desc(r),packs[r],decl*ref if ref and r in dm else None,norm,None if norm is None else norm-decl*ref,state] for r,need,decl,ref,norm,state in res],columns=["Renglón","Descripción","Presentación","Declaración g/ml","Anexo g/ml","Anexo menos declaración","Resultado"])
         st.dataframe(qd.style.map(paint,subset=["Resultado"]).format(precision=2,na_rep="—"),hide_index=True,use_container_width=True)
+        st.subheader("02 · Necesidad según consumo y stock")
+        st.caption("Unidades de la declaración. Necesidad = uso trimestral × días / 90 menos stock, con mínimo cero.")
+        usage=pd.DataFrame([[r,dm[r][2],dm[r][1],need,decl,decl-need,"COINCIDE" if abs(decl-need)<1e-6 else "NO COINCIDE"] for r,need,decl,ref,norm,state in res if r in dm],columns=["Renglón","Stock","Uso trimestral","Necesidad","Solicitado","Solicitado menos necesidad","Resultado"])
+        st.dataframe(usage.style.map(paint,subset=["Resultado"]).format(precision=3),hide_index=True,use_container_width=True)
+        st.subheader("03 · Precios e importes")
         pd2=pd.DataFrame([[int(r),desc(int(r)),p,v,cash(q*p),cash(q*p-v),"COINCIDE" if abs(cash(q*p)-v)<.005 else "NO COINCIDE"] for r,q,p,v,prov in a],columns=["Renglón","Descripción","Precio unitario","Total informado","Total calculado","Diferencia","Resultado"])
         st.dataframe(pd2.style.map(paint,subset=["Resultado"]).format(precision=2),hide_index=True,use_container_width=True)
