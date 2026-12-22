@@ -396,15 +396,178 @@ def partial_excel(d,a,ini,fin,total,hospital,names,issues):
         t.merge_range(i,0,i,6,msg,warn); t.set_row(i,35)
     w.close(); return f.getvalue()
 
+def single_control(file, is_order):
+    # Un documento ausente no es un error de OCR ni una cantidad igual a cero.
+    kind = "Anexo I" if is_order else "Declaración de Uso"
+    pending = ("Falta la Declaración de Uso. Queda pendiente comparar las cantidades con el consumo y el stock."
+               if is_order else "Falta el Anexo I. Quedan pendientes el período real, las cantidades requeridas y los importes.")
+    issues = []
+    period = "Referencia trimestral de 90 días"
+    total = None
+    hospital = ""
+    try:
+        if is_order:
+            rows, start, end, total, notes = read_anexo(pages(file), [])
+            issues.extend(notes)
+            if start and end and start <= end:
+                period = f"{start:%d/%m/%Y} al {end:%d/%m/%Y} · {(end-start).days+1} días"
+            else:
+                period = "Período sin verificar"
+                issues.append("Revisar las fechas del Anexo I.")
+            if total is None or not math.isfinite(total) or total < 0:
+                total = None
+                issues.append("No se pudo verificar el total impreso.")
+        else:
+            rows, hospital = read_dec(pages(file))
+            if len({r[0] for r in rows}) != len(rows):
+                issues.append("Hay renglones repetidos. Revisar cada registro por separado.")
+            if any(r[1] != int(r[1]) for r in rows):
+                issues.append("Verificar el separador decimal de las tasas de uso.")
+    except Exception:
+        return None, [], [], ["No se pudo leer el documento. Verificá el archivo y el campo de carga."], ""
+    if not rows or any(r[0]<1 or any(not math.isfinite(v) or v<0 for v in r[:4]) for r in rows):
+        return None, [], [], ["No se identificaron filas válidas. Revisá el tipo de documento y la calidad del escaneo."], ""
+    stream = io.BytesIO()
+    book = xlsxwriter.Workbook(stream, {"in_memory":True,"strings_to_formulas":False,"strings_to_urls":False})
+    sheet = book.add_worksheet("Resultados de control")
+    detail = book.add_worksheet("Detalle")
+    def fmt(**kw):
+        return book.add_format(dict(valign="vcenter", **kw))
+    title = fmt(bg_color="#17364B",font_color="white",bold=True)
+    header = fmt(bg_color="#216D65",font_color="white",bold=True,text_wrap=True)
+    warning = fmt(bg_color="#FEF3C7",font_color="#92400E",text_wrap=True)
+    red = fmt(bg_color="#FEE2E2",font_color="#991B1B")
+    green = fmt(bg_color="#DCFCE7",font_color="#166534")
+    wrap = fmt(text_wrap=True)
+    qty = fmt(num_format="#,##0.###")
+    money = fmt(num_format='"$" #,##0.00')
+    description = " · ".join(x for x in (hospital,CONVENIO,period) if x)
+    for sh in (sheet,detail):
+        sh.hide_gridlines(2)
+        sh.freeze_panes(3,0)
+        sh.set_landscape()
+        sh.fit_to_pages(1,0)
+        sh.set_column("A:A",11)
+        sh.set_column("B:B",40)
+        sh.set_column("C:I",18)
+        sh.set_column("H:I",23)
+        sh.set_row(0,28)
+        sh.set_row(1,31)
+        sh.set_row(2,32)
+        sh.set_row(3,36)
+    sheet.merge_range("A1:I1","CONTROL PARCIAL · "+kind.upper(),title)
+    sheet.merge_range("A2:I2",description,wrap)
+    sheet.merge_range("A3:I3",pending,warning)
+    detail.merge_range("A1:I1","DETALLE · "+kind.upper(),title)
+    detail.merge_range("A2:I2",file.name,wrap)
+    detail.merge_range("A3:I3",description,wrap)
+    if is_order:
+        cols=["Renglón","Descripción","Cantidad","Precio unitario","Total informado","Total calculado","Diferencia","Aritmética","Precio en base"]
+        raw=["Renglón","Proveedor según precio","Cantidad","Precio unitario","Importe impreso"]
+    else:
+        cols=["Renglón","Descripción","Uso trimestral","Stock","Solicitado","Necesidad a 90 días","Diferencia","Comparación a 90 días"]
+        raw=["Renglón","Descripción","Uso trimestral","Stock","Solicitado"]
+    detail.write_row("A4",raw,header)
+    sheet.write_row("A4",cols,header)
+    results=[]
+    for i,row in enumerate(rows,5):
+        r=int(row[0])
+        sheet.set_row(i-1,48)
+        detail.set_row(i-1,48)
+        sheet.write(i-1,0,r)
+        sheet.write(i-1,1,desc(r),wrap)
+        detail.write(i-1,0,r)
+        if is_order:
+            _,q,p,v,_=row
+            opts=[o[0] for o in B.get(r,[]) if abs(o[5]-p)<1e-6]
+            match="COINCIDE" if opts else ("REVISAR" if B.get(r) else "SIN REFERENCIA")
+            detail.write(i-1,1,", ".join(opts) or "Sin identificar",wrap)
+            calc=cash(q*p)
+            delta=cash(calc-v)
+            extra=[match]
+            sheet.write(i-1,8,match,green if opts else warning)
+            formula=f"=ROUND(C{i}*D{i},2)"
+            diff=f"=ROUND(F{i}-E{i},2)"
+        else:
+            _,u,stock,q=row
+            detail.write(i-1,1,desc(r),wrap)
+            calc=max(0,u-stock)
+            delta=round(q-calc,6)
+            extra=[]
+            formula=f"=MAX(0,C{i}-D{i})"
+            diff=f"=ROUND(E{i}-F{i},6)"
+        for j,value in enumerate(row[1:4],2):
+            style=money if is_order and j>2 else qty
+            detail.write(i-1,j,value,style)
+            sheet.write_formula(i-1,j,f"=Detalle!{chr(65+j)}{i}",style,value)
+        style=money if is_order else qty
+        state="COINCIDE" if delta==0 else "DIFERENCIA"
+        sheet.write_formula(i-1,5,formula,style,calc)
+        sheet.write_formula(i-1,6,diff,style,delta)
+        sheet.write_formula(i-1,7,f'=IF(G{i}=0,"COINCIDE","DIFERENCIA")',wrap,state)
+        results.append([r,desc(r),*row[1:4],calc,delta,state,*extra])
+    last=4+len(rows)
+    sheet.autofilter(3,0,last-1,len(cols)-1)
+    for state,color in (("COINCIDE",green),("DIFERENCIA",red)):
+        sheet.conditional_format(f"H5:H{last}",{"type":"cell","criteria":"==","value":'"'+state+'"',"format":color})
+    if is_order:
+        rec=cash(sum(x[5] for x in results))
+        reported=cash(sum(x[4] for x in results))
+        sheet.merge_range(last,0,last,3,"Suma de renglones leídos",header)
+        for c,value in (("E",reported),("F",rec)):
+            sheet.write_formula(f"{c}{last+1}",f"=ROUND(SUM({c}5:{c}{last}),2)",money,value)
+        if total is not None:
+            sheet.merge_range(last+1,0,last+1,3,"Total impreso del Anexo I",header)
+            sheet.write(last+1,4,total,money)
+            sheet.merge_range(last+2,0,last+2,3,"Total calculado menos total impreso",header)
+            sheet.write_formula(last+2,4,f"=ROUND(F{last+1}-E{last+2},2)",money,cash(rec-total))
+            if cash(rec-total) or cash(reported-total):
+                issues.append("El total del anexo difiere de la suma de los renglones. Revisar posibles omisiones.")
+        summary=f"{len(rows)} renglones · Total recalculado $ {rec:,.2f}"
+        if total is not None:
+            summary+=f" · Diferencia con el total impreso $ {cash(rec-total):,.2f}"
+        summary=summary.translate(str.maketrans(',.','.,'))
+        if any(x[-1]!="COINCIDE" for x in results):
+            issues.append("Hay precios sin coincidencia exacta en la base. Verificá proveedor y presentación.")
+    else:
+        summary=f"{len(rows)} registros · Necesidad orientativa = uso trimestral menos stock, con mínimo cero. Diferencia = solicitado menos necesidad."
+    if any(x[6]!=0 for x in results):
+        issues.append("Se detectaron diferencias en la comparación de los renglones leídos.")
+    for k,msg in enumerate([summary]+issues,last+4):
+        sheet.merge_range(k,0,k,8,msg,warning if k>last+4 else wrap)
+        sheet.set_row(k,32)
+    book.close()
+    return stream.getvalue(),cols,results,issues,description+" · "+summary
+
 st.title("Control de requerimientos · Fórmulas nutricionales")
 st.caption(CONVENIO+" · "+PROCESO+" | "+str(sum(len(x) for x in B.values()))+" adjudicaciones")
-st.info("Cargá los dos archivos. El control se realiza automáticamente y el Excel queda disponible para descargar. No se exige confirmación manual.")
+st.info("Cargá uno o ambos documentos. Con uno se genera un control parcial. Al agregar el segundo, se cruzan automáticamente los datos.")
 c1,c2=st.columns(2)
 f1=c1.file_uploader("Declaración de Uso",type=["pdf","png","jpg","jpeg","tif","tiff"],key="fn_dec")
 f2=c2.file_uploader("Anexo I de Requerimiento",type=["pdf","png","jpg","jpeg","tif","tiff"],key="fn_req")
+if not f1 and not f2:
+    st.session_state.pop("fn_auto",None)
+    st.session_state.pop("fn_single",None)
+    st.stop()
 if not f1 or not f2:
     st.session_state.pop("fn_auto",None)
+    file=f2 or f1
+    is_order=bool(f2)
+    key=("single-v1",is_order,file.name,hashlib.sha256(file.getvalue()).digest())
+    if st.session_state.get("fn_single",(None,))[0]!=key:
+        with st.spinner("Leyendo el documento y preparando el control parcial…"):
+            st.session_state["fn_single"]=(key,single_control(file,is_order))
+    data,cols,results,issues,summary=st.session_state["fn_single"][1]
+    if data:
+        st.info("Control parcial · "+("Falta la Declaración de Uso para comparar cantidades." if is_order else "Falta el Anexo I para verificar el período, las cantidades y los importes."))
+        st.download_button("Descargar Excel de control parcial",data,"Control_"+("Anexo_I" if is_order else "Declaracion_de_Uso")+".xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",type="primary")
+        st.caption(summary)
+    for msg in issues:
+        st.warning(msg)
+    if data:
+        st.dataframe(pd.DataFrame(results,columns=cols),hide_index=True,use_container_width=True)
     st.stop()
+st.session_state.pop("fn_single",None)
 key="grid-v1-"+hashlib.sha256(hashlib.sha256(f1.getvalue()).digest()+hashlib.sha256(f2.getvalue()).digest()).hexdigest()
 if "fn_auto" not in st.session_state or st.session_state["fn_auto"][0]!=key:
     with st.spinner("Procesando ambos documentos y generando el control…"):
