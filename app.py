@@ -73,10 +73,113 @@ def ocr(im,numeric=False):
     cfg="--psm 6 -c preserve_interword_spaces=1"
     if numeric: cfg+=" -c tessedit_char_whitelist=0123456789.,"
     return pytesseract.image_to_string(im,lang="eng",config=cfg,timeout=30)
-def read_dec(ps):
+import numpy as np
+
+def lines(v,limit):
+    z=np.flatnonzero(v>limit)
+    return [int(round(g.mean())) for g in np.split(z,np.where(np.diff(z)>4)[0]+1) if g.size]
+def straighten(im):
+    small=im.resize((im.width//2,im.height//2))
+    def score(a):
+        v=(np.asarray(small.rotate(a,fillcolor=255))<130).sum(1)
+        return (np.sort(v)[-14:]**2).sum()
+    angle=max(range(-25,26),key=lambda i:score(i/10))/10
+    return im.rotate(angle,fillcolor=255)
+def borders(a):
+    thick=a.copy()
+    for k in range(1,5):
+        thick[k:] |= a[:-k]
+        thick[:-k] |= a[k:]
+    return lines(thick.sum(1),a.shape[1]*.6)
+def panel(im,xs,ys,indices,pad):
+    out=Image.new("L",(sum(xs[i+1]-xs[i]+35 for i in indices),60*(len(ys)-1)),255)
+    for k,(top,bot) in enumerate(zip(ys,ys[1:])):
+        pos=12
+        for i in indices:
+            middle=(top+bot)//2
+            part=im.crop((xs[i]+pad,max(top+4,middle-21),xs[i+1]-pad,min(bot-4,middle+21)))
+            out.paste(part,(pos,60*k+30-part.height//2))
+            pos+=part.width+35
+    return out.resize((out.width*2,out.height*2))
+
+def scanned_usage(im):
+    for rotation in (270,0,90,180):
+        img=straighten(im.convert('L').rotate(rotation,expand=True,fillcolor=255))
+        a=np.asarray(img)<140
+        ys=lines(a.sum(1),img.width*.21)
+        if len(ys)<3 or len(ys)>200: continue
+        # Require a four-column grid and the hospital header.
+        xs=borders(a[ys[0]:ys[-1]].T)
+        if len(xs)!=5 or min(np.diff(ys))<13: continue
+        header=ocr(img.crop((max(0,xs[0]-20),max(0,ys[0]-5*(ys[1]-ys[0])),min(img.width,xs[-1]+20),ys[0]-5)))
+        m=re.search(r'HOSPITAL\s*:?\s*([^\n]+)',header,re.I)
+        if not m: continue
+        data=ocr(panel(img,xs,ys[1:],range(4),4))
+        parsed=[]; sizes={}
+        for line in data.splitlines():
+            # Strip pack sizes before extracting the four quantities.
+            sizes_in_row=re.findall(r'(\d+)\s*(ml|gr?|cc)\b',line,re.I)
+            clean=re.sub(r'\d+\s*(?:ml|gr?|cc)\b',' ',line,flags=re.I)
+            values=re.findall(r'\d+(?:[.,]\d+)?',clean)
+            if not values: continue
+            if len(values)!=4: raise ValueError('Declaración ambigua')
+            r=int(values[0]); stock,usage,requested=[float(v.replace(',','.')) for v in values[1:]]
+            parsed.append([r,usage,stock,requested])
+            if sizes_in_row:
+                sizes[r]=int(sizes_in_row[0][0]) if len(set(sizes_in_row))==1 and sizes_in_row[0][1].lower() in ("ml","cc") else 0
+        if len(parsed)!=len(ys)-2: raise ValueError('Declaración incompleta')
+        return parsed,m[1].strip(),sizes
+
+def scanned_order(im):
+    img=straighten(im.convert('L'))
+    a=np.asarray(img)<140
+    ys=borders(a)
+    if len(ys)>200: return None
+    for j in range(1,len(ys)-2):
+        if ys[j+1]-ys[j]<35: continue
+        xs=borders(a[ys[j]+5:ys[j+1]-5].T)
+        if len(xs)!=8 or np.argmax(np.diff(xs))!=4: continue
+        # Follow the seven columns until the merged total line.
+        start=j
+        def divisions(i):
+            z=borders(a[ys[i]+4:ys[i+1]-4].T)
+            return sum(any(abs(k-x)<10 for k in z) for x in xs)
+        while start>0 and ys[start]-ys[start-1]>25 and divisions(start-1)>=7: start-=1
+        end=j+1
+        while end<len(ys)-1 and divisions(end)>=7: end+=1
+        if end>=len(ys)-1 or end-start<2: continue
+        top=ys[start]; bottom=ys[end]
+        xs=borders(a[top+3:bottom-3].T)
+        if len(xs)!=8: continue
+        head=img.crop((xs[0]+15,max(0,ys[0]-10),xs[-1]-15,top-5))
+        dates=re.findall(r'\d{1,2}/\d{1,2}/\d{4}',ocr(head.resize((int(head.width*1.5),int(head.height*1.5)))))
+        if len(dates)<2: continue
+        ini,fin=[datetime.strptime(v,'%d/%m/%Y').date() for v in dates[:2]]
+        detail=ocr(panel(img,xs,ys[start+1:end+1],[0,3,5,6],4))
+        foot=img.crop((xs[6]+9,bottom+7,xs[7]-4,ys[end+1]-10))
+        amount=ocr(foot.resize((foot.width*2,foot.height*2)))
+        rows=[]
+        for line in detail.splitlines():
+            if not line.strip(): continue
+            parts=line.replace('$',' ').split()
+            if len(parts)!=4: raise ValueError('Columnas incompletas')
+            r=int(parts[0]); q,p,v=map(num,parts[1:])
+            rows.append([r,q,p,v,provider(r,p)])
+        if len(rows)!=end-start-1: raise ValueError('Anexo incompleto')
+        return rows,ini,fin,num(amount.strip()),[]
+
+
+def read_dec(ps,sizes=None):
     rows=[]; hospital=""
     for t,im in ps:
         if "Hoja Adicional de Firmas" in t: continue
+        if len(t.strip())<=150:
+            scan=scanned_usage(im)
+            if scan:
+                detail,hospital,units=scan
+                rows.extend(detail)
+                if sizes is not None: sizes.update(units)
+                continue
         t=t if len(t)>150 else ocr(im)
         m=re.search(r"HOSPITAL\s*:\s*([^\n]+)",t,re.I)
         if m: hospital=m[1].strip()
@@ -88,6 +191,15 @@ def read_anexo(ps,d):
     rows=[]; ini=fin=total=None; issues=[]
     for t,im in ps:
         if "Hoja Adicional de Firmas" in t: continue
+        if len(t.strip())<=150:
+            scan=scanned_order(im)
+            if scan:
+                detail,first,last,printed,_=scan
+                if ini is not None and (ini,fin)!=(first,last):
+                    issues.append("Períodos distintos en el Anexo.")
+                rows.extend(detail)
+                ini,fin,total=first,last,printed
+                continue
         dates=re.findall(r"\d{1,2}/\d{1,2}/\d{4}",t)
         if len(dates)<2: dates=re.findall(r"\d{1,2}/\d{1,2}/\d{4}",ocr(crop(im,(.18,.21,.88,.245))))
         if len(dates)>=2 and ini is None:
@@ -136,7 +248,7 @@ def evaluate(d,a,refs,days,base):
         known=r in dm and bool(rows) and ref>0 and all(opts) and len({o[1] for o in B.get(r,[])})==1
         norm=sum(x[1]*o[4]/o[3] for x,o in zip(rows,opts)) if known else None
         pack=known and all(abs(x[1]*o[4]/o[3]/pack_size(r,o)-round(x[1]*o[4]/o[3]/pack_size(r,o)))<1e-6 for x,o in zip(rows,opts))
-        state="SIN EQUIVALENCIA" if not known else ("COINCIDE" if abs(need-decl)<1e-6 and abs(norm-need*ref)<1e-6 and pack else "NO COINCIDE")
+        state="FALTA EN ANEXO" if not rows else "SIN EQUIVALENCIA" if not known else ("COINCIDE" if abs(need-decl)<1e-6 and abs(norm-need*ref)<1e-6 and pack else "NO COINCIDE")
         results.append((r,need,decl,ref,norm,state))
     return results
 def make_excel(d,a,refs,ini,fin,base,total,hospital,names):
@@ -214,6 +326,8 @@ def make_excel(d,a,refs,ini,fin,base,total,hospital,names):
             if b: pcs.append(f"ABS(Detalle!G{k}/Detalle!J{b}-ROUND(Detalle!G{k}/Detalle!J{b},0))<0.000001")
         extra=","+",".join(pcs) if pcs else ""
         s.write_formula(i-1,6,f'=IF(NOT(ISNUMBER(F{i})),"SIN EQUIVALENCIA",IF(AND(ABS(F{i})<0.000001,ABS(C{i}-D{i})<0.000001{extra}),"COINCIDE","NO COINCIDE"))',status,state)
+        if not match:
+            s.write(i-1,6,"FALTA EN ANEXO",status)
     ph=len(results)+9
     s.merge_range(ph-1,0,ph-1,6,"02 | COMPARATIVA DE PRECIOS E IMPORTES",green)
     s.write_row(ph,0,["Renglón","Descripción del renglón","Precio unitario Anexo I","Importe Anexo I","Importe calculado","Diferencia","Resultado"],green); s.set_row(ph,35)
@@ -291,12 +405,13 @@ f2=c2.file_uploader("Anexo I de Requerimiento",type=["pdf","png","jpg","jpeg","t
 if not f1 or not f2:
     st.session_state.pop("fn_auto",None)
     st.stop()
-key=hashlib.sha256(hashlib.sha256(f1.getvalue()).digest()+hashlib.sha256(f2.getvalue()).digest()).hexdigest()
+key="grid-v1-"+hashlib.sha256(hashlib.sha256(f1.getvalue()).digest()+hashlib.sha256(f2.getvalue()).digest()).hexdigest()
 if "fn_auto" not in st.session_state or st.session_state["fn_auto"][0]!=key:
     with st.spinner("Procesando ambos documentos y generando el control…"):
         d=[]; a=[]; h=""; ini=fin=total=None; issues=[]
         try:
-            d,h=read_dec(pages(f1))
+            sizes={}
+            d,h=read_dec(pages(f1),sizes)
         except Exception:
             issues.append("No se pudo leer la Declaración de Uso.")
         try:
@@ -320,6 +435,7 @@ if "fn_auto" not in st.session_state or st.session_state["fn_auto"][0]!=key:
         for row in d+a:
             r=int(row[0]); contents={o[2] for o in B.get(r,[])}
             refs[r]=next(iter(contents)) if len(contents)==1 else 0
+        refs.update(sizes)
         names=(f1.name,f2.name)
         if issues:
             data=partial_excel(d,a,ini,fin,total,h,names,issues)
@@ -347,6 +463,11 @@ else:
         st.success("Control aritmético realizado. No se detectaron diferencias en las filas leídas.")
     else:
         st.warning("Control realizado con diferencias o equivalencias no identificadas. Consultá el Excel.")
+    missing=sorted({r[0] for r in d}-{r[0] for r in a})
+    if missing:
+        st.warning("Renglones de la declaración ausentes en el Anexo I: "+", ".join(map(str,missing)))
+    if any(not float(row[1]).is_integer() for row in d):
+        st.warning("Se detectaron tasas de uso con decimales. Revisá la unidad y el separador decimal en la hoja Detalle.")
     with st.expander("Ver resultados del control"):
         st.caption(f"{h} · {(fin-ini).days+1} días de consumo · base trimestral 90 días")
         def paint(v): return {"COINCIDE":"background-color:#DCFCE7;color:#166534","NO COINCIDE":"background-color:#FEE2E2;color:#991B1B","SIN EQUIVALENCIA":"background-color:#FEF3C7;color:#92400E"}.get(v,"")
