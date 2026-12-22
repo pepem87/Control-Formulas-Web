@@ -291,8 +291,9 @@ def make_excel(d,a,refs,ini,fin,base,total,hospital,names):
     t.write_datetime("B4",datetime.combine(ini,datetime.min.time()),df); t.write_datetime("D4",datetime.combine(fin,datetime.min.time()),df)
     t.write_formula("F4","=D4-B4+1",n,days); t.write("H4",base,inp); t.write_formula("J4","=F4/H4",n,days/base)
     t.write("A5","Total Anexo",blue); t.write("B5",total,inp)
-    t.merge_range("A6:J6","DECLARACIÓN DE USO · "+names[0],blue)
-    t.write_row("A7",["Renglón","Descripción","Uso trimestral","Stock","Declarado","Referencia g/ml","Unidad","Necesidad neta","Necesidad g/ml","Declarado g/ml"],blue)
+    t.merge_range("A6:J6","ESTADÍSTICA DE USO · "+names[0],blue)
+    t.write_row("A7",["RENGLON","Descripción","TASA DE USO TRIMESTRAL","STOCK ACTUAL","CANTIDADES SOLICITADAS","Referencia g/ml","Unidad","Necesidad neta","Necesidad g/ml","Declarado g/ml"],blue)
+    t.set_row(6,46)
     dm={int(x[0]):x for x in d}; dr={}
     for j,(r,need,decl,ref,norm,state) in enumerate(results,8):
         _,u,stock,q=dm.get(r,[r,0,0,0]); dr[r]=j
@@ -305,8 +306,9 @@ def make_excel(d,a,refs,ini,fin,base,total,hospital,names):
         t.write_formula(j-1,8,f'=IF(F{j}>0,H{j}*F{j},"")',n,need*ref if ref else "")
         t.write_formula(j-1,9,f'=IF(F{j}>0,E{j}*F{j},"")',n,decl*ref if ref else "")
     h=len(results)+10
-    t.merge_range(h-1,0,h-1,9,"ANEXO I · "+names[1],blue)
-    t.write_row(h,0,["Renglón","Proveedor identificado / inferido","Cantidad","Precio","Total informado","Factor N/M","Cantidad g/ml","Total calculado","Diferencia","Control"],blue)
+    t.merge_range(h-1,0,h-1,9,"ANEXO I · REQUERIMIENTO · "+names[1],blue)
+    t.write_row(h,0,["N° Renglón","Proveedor identificado / inferido","Cantidad en Unidades","Precio Unitario ($)","Precio Total ($)","Factor N/M","Cantidad g/ml","Total calculado","Diferencia","Control"],blue)
+    t.set_row(h,45)
     ar=h+2; arend=ar+len(a)-1; br={}; bh=arend+4
     t.merge_range(bh-2,0,bh-2,9,"BASE INTERNA · "+FUENTE,ochre)
     t.write_row(bh-1,0,["Renglón","Proveedor","Presentación","Unidad","Cantidad M","Cantidad N","Factor N/M","Precio histórico","Fila análisis","Múltiplo"],ochre)
@@ -323,33 +325,48 @@ def make_excel(d,a,refs,ini,fin,base,total,hospital,names):
         t.write_formula(j-1,7,f"=ROUND(C{j}*D{j},2)",moneyfmt,calc)
         t.write_formula(j-1,8,f"=H{j}-E{j}",moneyfmt,diff)
         t.write_formula(j-1,9,f'=IF(ABS(I{j})<0.005,"COINCIDE","NO COINCIDE")',status,"COINCIDE" if abs(diff)<.005 else "NO COINCIDE")
-    s.merge_range("A5:G5","01 | CANTIDADES ENTRE DOCUMENTOS · Diferencia = Anexo I − Declaración",green)
-    s.write_row("A6",["Renglón","Descripción del renglón","Presentación del anexo","Declaración (convertida)","Anexo I (convertido)","Diferencia","Resultado"],green); s.set_row(5,35)
+    s.set_column("B:B",34)
+    s.set_column("C:I",22)
+    s.merge_range("A5:B5","01 | CANTIDADES ENTRE DOCUMENTOS",green)
+    s.write("C5","ESTADÍSTICA DE USO",blue)
+    s.write("D5","ANEXO I",blue)
+    s.merge_range("E5:H5","CONTROL · ¿Coinciden las cantidades al pasarlas a la misma unidad?",green)
+    s.write("I5","Control de envases",ochre)
+    s.set_row(4,38)
+    s.write_row("A6",["N° Renglón","Descripción","CANTIDADES SOLICITADAS","Cantidad en Unidades","Estadística de uso en g o ml","Anexo I en g o ml","Anexo I menos Estadística de uso (F − E)","¿Coinciden E y F?","¿Envases enteros?"],green)
+    s.set_row(5,52)
     for i,(r,need,decl,ref,norm,state) in enumerate(results,7):
         j=dr[r]; s.write_number(i-1,0,r,txt); s.write(i-1,1,desc(r)+" ("+(B[r][0][1] if B.get(r) else "?")+")",txt); s.set_row(i-1,42)
-        for col,src,val in [(3,"J",decl*ref)]:
+        if r in dm:
+            s.write_formula(i-1,2,f"=Detalle!E{j}",n,decl)
+        for col,src,val in [(4,"J",decl*ref)]:
             s.write_formula(i-1,col,f'=IF(ISNUMBER(Detalle!{src}{j}),Detalle!{src}{j},"")',n,val if ref and r in dm else "")
         match=[(k,x) for k,x in enumerate(a,ar) if int(x[0])==r]
+        if len(match)==1:
+            k,row=match[0]
+            s.write_formula(i-1,3,f"=Detalle!C{k}",n,row[1])
+        elif match:
+            s.write(i-1,3,"Ver Detalle · varias filas",txt)
         cond=",".join(f"Detalle!F{k}<=0" for k,x in match); terms="+".join(f"Detalle!G{k}" for k,x in match)
         formula=f'=IF(OR(Detalle!F{j}<=0,{cond}),"",{terms})' if match and r in dm and len({o[1] for o in B.get(r,[])})==1 else '=""'
-        s.write_formula(i-1,4,formula,n,norm if norm is not None else "")
-        s.write_formula(i-1,5,f'=IF(AND(ISNUMBER(D{i}),ISNUMBER(E{i})),E{i}-D{i},"")',n,norm-decl*ref if norm is not None else "")
+        s.write_formula(i-1,5,formula,n,norm if norm is not None else "")
+        s.write_formula(i-1,6,f'=IF(AND(ISNUMBER(E{i}),ISNUMBER(F{i})),F{i}-E{i},"")',n,norm-decl*ref if norm is not None else "")
         pcs=[]
         for k,x in match:
             b=br.get((r,x[4]))
             if b: pcs.append(f"ABS(Detalle!G{k}/Detalle!J{b}-ROUND(Detalle!G{k}/Detalle!J{b},0))<0.000001")
         if pcs:
-            s.write_formula(i-1,2,f'=IF(ISNUMBER(F{i}),IF(AND({",".join(pcs)}),"ENTERA","REVISAR"),"SIN DATOS")',status,presentation(r,a,norm))
+            s.write_formula(i-1,8,f'=IF(ISNUMBER(G{i}),IF(AND({",".join(pcs)}),"ENTERA","REVISAR"),"SIN DATOS")',status,presentation(r,a,norm))
         else:
-            s.write(i-1,2,"SIN DATOS",status)
+            s.write(i-1,8,"SIN DATOS",status)
         if not match or r not in dm:
-            s.write(i-1,6,state,status)
+            s.write(i-1,7,state,status)
         else:
-            s.write_formula(i-1,6,f'=IF(NOT(ISNUMBER(F{i})),"SIN EQUIVALENCIA",IF(ABS(F{i})<0.000001,"COINCIDE","NO COINCIDE"))',status,state)
+            s.write_formula(i-1,7,f'=IF(NOT(ISNUMBER(G{i})),"SIN EQUIVALENCIA",IF(ABS(G{i})<0.000001,"COINCIDE","NO COINCIDE"))',status,state)
     nh=len(results)+9
-    s.merge_range(nh-1,0,nh-1,6,"02 | NECESIDAD SEGÚN CONSUMO Y STOCK · Unidades de la declaración",green)
-    s.write_row(nh,0,["Renglón","Stock actual","Uso trimestral","Necesidad del período","Solicitado","Solicitado menos necesidad","Resultado"],green)
-    s.set_row(nh,36)
+    s.merge_range(nh-1,0,nh-1,6,"02 | ESTADÍSTICA DE USO · Necesidad = tasa trimestral × días / 90 menos stock (mínimo cero)",green)
+    s.write_row(nh,0,["RENGLON","STOCK ACTUAL","TASA DE USO TRIMESTRAL","Necesidad calculada del período","CANTIDADES SOLICITADAS","Solicitado menos necesidad (E − D)","¿Coinciden D y E?"],green)
+    s.set_row(nh,52)
     units=fmt(num_format="#,##0.000")
     for i,(r,need,decl,ref,norm,state) in enumerate(results,nh+2):
         s.write(i-1,0,r)
@@ -363,11 +380,11 @@ def make_excel(d,a,refs,ini,fin,base,total,hospital,names):
         s.write_formula(i-1,5,f"=E{i}-D{i}",units,decl-need)
         s.write_formula(i-1,6,f'=IF(ABS(F{i})<0.000001,"COINCIDE","NO COINCIDE")',status,"COINCIDE" if abs(decl-need)<1e-6 else "NO COINCIDE")
     ph=nh+len(results)+3
-    s.merge_range(ph-1,0,ph-1,6,"03 | COMPARATIVA DE PRECIOS E IMPORTES",green)
-    s.write_row(ph,0,["Renglón","Descripción del renglón","Precio unitario Anexo I","Importe Anexo I","Importe calculado","Diferencia","Resultado"],green); s.set_row(ph,35)
+    s.merge_range(ph-1,0,ph-1,6,"03 | ANEXO I · REQUERIMIENTO · ¿Cantidad en Unidades × Precio Unitario ($) coincide con Precio Total ($)?",green)
+    s.write_row(ph,0,["N° Renglón","Cantidad en Unidades","Precio Unitario ($)","Precio Total ($)","Total calculado (B × C)","Calculado menos informado (E − D)","¿Coinciden D y E?","Descripción","Proveedor inferido"],green); s.set_row(ph,50)
     for i,(r,q,p,v,prov) in enumerate(a,ph+2):
         j=ar+i-ph-2; r=int(r); calc=cash(q*p); diff=cash(calc-v)
-        s.write_number(i-1,0,r,txt); s.write(i-1,1,desc(r)+" · "+str(prov),txt); s.set_row(i-1,42)
+        s.write_number(i-1,0,r,txt); s.write_formula(i-1,1,f"=Detalle!C{j}",n,q); s.write(i-1,7,desc(r),txt); s.write(i-1,8,str(prov),txt); s.set_row(i-1,67)
         for col,src,val in [(2,"D",p),(3,"E",v),(4,"H",calc),(5,"I",diff)]:
             s.write_formula(i-1,col,f"=Detalle!{src}{j}",moneyfmt,val)
         s.write_formula(i-1,6,f"=Detalle!J{j}",status,"COINCIDE" if abs(diff)<.005 else "NO COINCIDE")
@@ -379,7 +396,7 @@ def make_excel(d,a,refs,ini,fin,base,total,hospital,names):
     good=abs(delta)<.005 and abs(sum(x[3] for x in a)-total)<.005 and all(abs(cash(x[1]*x[2])-x[3])<.005 for x in a)
     s.write_formula(last-1,6,f'=IF(AND(ABS(F{last})<0.005,ABS(SUM(D{ph+2}:D{last-1})-D{last})<0.005,COUNTIF(G{ph+2}:G{last-1},"NO COINCIDE")=0),"COINCIDE","NO COINCIDE")',status,"COINCIDE" if good else "NO COINCIDE")
     s.merge_range(last+1,0,last+1,6,"Cantidades en g/ml equivalentes. Precios del Anexo: control aritmético, no de vigencia. Consultar Detalle.",txt)
-    for sh,rg,col,first in [(s,f"G{nh+2}:G{ph-2}","G",nh+2),(s,f"C7:C{len(results)+6}","C",7),(s,f"G7:G{len(results)+6}","G",7),(s,f"G{ph+2}:G{last}","G",ph+2),(t,f"J{ar}:J{arend}","J",ar)]:
+    for sh,rg,col,first in [(s,f"G{nh+2}:G{ph-2}","G",nh+2),(s,f"I7:I{len(results)+6}","I",7),(s,f"H7:H{len(results)+6}","H",7),(s,f"G{ph+2}:G{last}","G",ph+2),(t,f"J{ar}:J{arend}","J",ar)]:
         for label,fg,bg in [(x,"#92400E","#FEF3C7") for x in ("REVISAR","FALTA EN ANEXO","FALTA DECLARACIÓN")]+[("COINCIDE","#166534","#DCFCE7"),("NO COINCIDE","#991B1B","#FEE2E2"),("SIN EQUIVALENCIA","#92400E","#FEF3C7")]:
             sh.conditional_format(rg,{"type":"formula","criteria":'=$'+col+str(first)+'="'+label+'"',"format":fmt(bold=True,font_color=fg,bg_color=bg)})
     w.close(); return f.getvalue()
@@ -403,14 +420,16 @@ def partial_excel(d,a,ini,fin,total,hospital,names,issues):
     s.merge_range("A5:G5","01 | COMPARATIVA DE CANTIDADES",head)
     s.merge_range("A6:G6","NO EVALUABLE: faltan datos fiables para el control completo. Consultar Detalle.",warn); s.set_row(5,34)
     s.merge_range("A8:G8","02 | COMPARATIVA DE PRECIOS E IMPORTES",head)
-    s.write_row("A9",["Renglón","Descripción","Precio unitario","Total informado","Total calculado","Diferencia","Resultado"],head); s.set_row(8,32)
+    s.write_row("A9",["N° Renglón","Descripción","Precio Unitario ($)","Precio Total ($)","Total calculado","Diferencia","Resultado"],head); s.set_row(8,32)
     t.merge_range("A1:G1","DETALLE | DOCUMENTOS Y OBSERVACIONES",title)
-    t.merge_range("A2:G2","DECLARACIÓN DE USO · "+names[0],blue)
-    t.write_row("A3",["Renglón","Descripción","Uso trimestral","Stock","Cantidad declarada"],blue)
+    t.merge_range("A2:G2","ESTADÍSTICA DE USO · "+names[0],blue)
+    t.write_row("A3",["RENGLON","Descripción","TASA DE USO TRIMESTRAL","STOCK ACTUAL","CANTIDADES SOLICITADAS"],blue)
+    t.set_row(2,45)
     for i,(r,u,stock,q) in enumerate(d,4): t.write_row(i-1,0,[int(r),desc(int(r)),u,stock,q],numfmt)
     h=len(d)+6
-    t.merge_range(h-1,0,h-1,6,"ANEXO I · "+names[1],blue)
-    t.write_row(h,0,["Renglón","Proveedor inferido","Cantidad","Precio","Total informado"],blue)
+    t.merge_range(h-1,0,h-1,6,"ANEXO I · REQUERIMIENTO · "+names[1],blue)
+    t.write_row(h,0,["N° Renglón","Proveedor inferido","Cantidad en Unidades","Precio Unitario ($)","Precio Total ($)"],blue)
+    t.set_row(h,42)
     for i,(r,q,p,v,prov) in enumerate(a,10):
         j=h+2+i-10; calc=cash(q*p); delta=cash(calc-v)
         t.write_row(j-1,0,[int(r),prov,q,p,v],numfmt)
@@ -432,7 +451,7 @@ def partial_excel(d,a,ini,fin,total,hospital,names,issues):
 
 def single_control(file, is_order):
     # Un documento ausente no es un error de OCR ni una cantidad igual a cero.
-    kind = "Anexo I" if is_order else "Declaración de Uso"
+    kind = "Anexo I · Requerimiento" if is_order else "Estadística de uso"
     pending = ("Falta la Declaración de Uso. Queda pendiente comparar las cantidades con el consumo y el stock."
                if is_order else "Falta el Anexo I. Quedan pendientes el período real, las cantidades requeridas y los importes.")
     issues = []
@@ -488,7 +507,7 @@ def single_control(file, is_order):
         sh.set_row(0,28)
         sh.set_row(1,31)
         sh.set_row(2,32)
-        sh.set_row(3,36)
+        sh.set_row(3,52)
     sheet.merge_range("A1:I1","CONTROL PARCIAL · "+kind.upper(),title)
     sheet.merge_range("A2:I2",description,wrap)
     sheet.merge_range("A3:I3",pending,warning)
@@ -496,11 +515,11 @@ def single_control(file, is_order):
     detail.merge_range("A2:I2",file.name,wrap)
     detail.merge_range("A3:I3",description,wrap)
     if is_order:
-        cols=["Renglón","Descripción","Cantidad","Precio unitario","Total informado","Total calculado","Diferencia","Aritmética","Precio en base"]
-        raw=["Renglón","Proveedor según precio","Cantidad","Precio unitario","Importe impreso"]
+        cols=["N° Renglón","Descripción","Cantidad en Unidades","Precio Unitario ($)","Precio Total ($)","Total calculado","Diferencia","Aritmética","Precio en base"]
+        raw=["N° Renglón","Proveedor según precio","Cantidad en Unidades","Precio Unitario ($)","Precio Total ($)"]
     else:
-        cols=["Renglón","Descripción","Uso trimestral","Stock","Solicitado","Necesidad a 90 días","Diferencia","Comparación a 90 días"]
-        raw=["Renglón","Descripción","Uso trimestral","Stock","Solicitado"]
+        cols=["RENGLON","Descripción","TASA DE USO TRIMESTRAL","STOCK ACTUAL","CANTIDADES SOLICITADAS","Necesidad a 90 días","Diferencia","Comparación a 90 días"]
+        raw=["RENGLON","Descripción","TASA DE USO TRIMESTRAL","STOCK ACTUAL","CANTIDADES SOLICITADAS"]
     detail.write_row("A4",raw,header)
     sheet.write_row("A4",cols,header)
     results=[]
@@ -587,7 +606,7 @@ if not f1 or not f2:
     st.session_state.pop("fn_auto",None)
     file=f2 or f1
     is_order=bool(f2)
-    key=("single-v1",is_order,file.name,hashlib.sha256(file.getvalue()).digest())
+    key=("single-headers-v2",is_order,file.name,hashlib.sha256(file.getvalue()).digest())
     if st.session_state.get("fn_single",(None,))[0]!=key:
         with st.spinner("Leyendo el documento y preparando el control parcial…"):
             st.session_state["fn_single"]=(key,single_control(file,is_order))
@@ -602,7 +621,7 @@ if not f1 or not f2:
         st.dataframe(pd.DataFrame(results,columns=cols),hide_index=True,use_container_width=True)
     st.stop()
 st.session_state.pop("fn_single",None)
-key="separate-v2-"+hashlib.sha256(hashlib.sha256(f1.getvalue()).digest()+hashlib.sha256(f2.getvalue()).digest()).hexdigest()
+key="headers-v3-"+hashlib.sha256(hashlib.sha256(f1.getvalue()).digest()+hashlib.sha256(f2.getvalue()).digest()).hexdigest()
 if "fn_auto" not in st.session_state or st.session_state["fn_auto"][0]!=key:
     with st.spinner("Procesando ambos documentos y generando el control…"):
         d=[]; a=[]; h=""; ini=fin=total=None; issues=[]
@@ -673,12 +692,14 @@ else:
         st.caption(f"{h} · {(fin-ini).days+1} días de consumo · base trimestral 90 días")
         def paint(v): return {"COINCIDE":"background-color:#DCFCE7;color:#166534","NO COINCIDE":"background-color:#FEE2E2;color:#991B1B","SIN EQUIVALENCIA":"background-color:#FEF3C7;color:#92400E"}.get(v,"")
         st.subheader("01 · Cantidades entre documentos")
-        qd=pd.DataFrame([[r,desc(r),packs[r],decl*ref if ref and r in dm else None,norm,None if norm is None else norm-decl*ref,state] for r,need,decl,ref,norm,state in res],columns=["Renglón","Descripción","Presentación","Declaración g/ml","Anexo g/ml","Anexo menos declaración","Resultado"])
+        raw={r:[x[1] for x in a if int(x[0])==r] for r in dm.keys()|{int(x[0]) for x in a}}
+        st.caption("Las cantidades originales se comparan después de convertirlas a gramos o mililitros. El control de envases es independiente.")
+        qd=pd.DataFrame([[r,desc(r)," + ".join(f"{q:g}" for q in raw[r]) or "—",decl if r in dm else None,packs[r],decl*ref if ref and r in dm else None,norm,None if norm is None else norm-decl*ref,state] for r,need,decl,ref,norm,state in res],columns=["N° Renglón","Descripción","Cantidad en Unidades","CANTIDADES SOLICITADAS","Presentación","Estadística de uso g/ml","Anexo g/ml","Anexo menos declaración","Resultado"])
         st.dataframe(qd.style.map(paint,subset=["Resultado"]).format(precision=2,na_rep="—"),hide_index=True,use_container_width=True)
         st.subheader("02 · Necesidad según consumo y stock")
         st.caption("Unidades de la declaración. Necesidad = uso trimestral × días / 90 menos stock, con mínimo cero.")
-        usage=pd.DataFrame([[r,dm[r][2],dm[r][1],need,decl,decl-need,"COINCIDE" if abs(decl-need)<1e-6 else "NO COINCIDE"] for r,need,decl,ref,norm,state in res if r in dm],columns=["Renglón","Stock","Uso trimestral","Necesidad","Solicitado","Solicitado menos necesidad","Resultado"])
+        usage=pd.DataFrame([[r,dm[r][2],dm[r][1],need,decl,decl-need,"COINCIDE" if abs(decl-need)<1e-6 else "NO COINCIDE"] for r,need,decl,ref,norm,state in res if r in dm],columns=["RENGLON","STOCK ACTUAL","TASA DE USO TRIMESTRAL","Necesidad","CANTIDADES SOLICITADAS","Solicitado menos necesidad","Resultado"])
         st.dataframe(usage.style.map(paint,subset=["Resultado"]).format(precision=3),hide_index=True,use_container_width=True)
         st.subheader("03 · Precios e importes")
-        pd2=pd.DataFrame([[int(r),desc(int(r)),p,v,cash(q*p),cash(q*p-v),"COINCIDE" if abs(cash(q*p)-v)<.005 else "NO COINCIDE"] for r,q,p,v,prov in a],columns=["Renglón","Descripción","Precio unitario","Total informado","Total calculado","Diferencia","Resultado"])
+        pd2=pd.DataFrame([[int(r),desc(int(r)),q,p,v,cash(q*p),cash(q*p-v),"COINCIDE" if abs(cash(q*p)-v)<.005 else "NO COINCIDE"] for r,q,p,v,prov in a],columns=["N° Renglón","Descripción","Cantidad en Unidades","Precio Unitario ($)","Precio Total ($)","Total calculado","Diferencia","Resultado"])
         st.dataframe(pd2.style.map(paint,subset=["Resultado"]).format(precision=2),hide_index=True,use_container_width=True)
